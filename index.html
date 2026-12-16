@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Jarvis HUD</title>
+
+<script>
+/* =================  CONFIG: the only part you need to edit  ================= */
+const CONFIG = {
+  name: "Jarvis",          // wake word
+  userName: "sir",         // what it calls you
+
+  // Leave apiKey "" and the app asks once, then saves it on this device only.
+  // NEVER paste a key here if your GitHub repo or page is public.
+  apiKey: "",
+  visionModel: "claude-sonnet-5-5",   // used when looking through the camera
+  chatModel:   "claude-haiku-5-5",    // faster, used for conversation tips
+
+  personality: "You are a calm, sharp assistant in a pair of smart glasses. Answer in 1-3 short spoken sentences. No lists or markdown. Use clock directions and left/right for locations. If you can't see clearly, say so.",
+  aboutMe: "",             // e.g. "I build furniture and like cars."
+
+  speak: true,             // read answers aloud
+  voiceName: "Daniel",     // falls back to the default voice if missing
+  language: "en-US",
+  coachEverySeconds: 20,   // minimum gap between conversation tips
+
+  // Add your own buttons here. Saying "Jarvis, <label>" also runs them.
+  // repeat: seconds between automatic scans (0 = run once)
+  modes: [
+    { label: "Look",  repeat: 0,  prompt: "Tell me the most useful things about what you see." },
+    { label: "Path",  repeat: 6,  prompt: "Suggest the clearest walking path and name obstacles or drop-offs, most urgent first. Never say it is definitely safe." },
+    { label: "Build", repeat: 0,  prompt: "I'm building something. Say what you see, where the next part likely goes, and what to check first." },
+    { label: "Read",  repeat: 0,  prompt: "Read the important text in view." }
+  ]
+};
+/* ===========================  END OF CONFIG  ================================ */
+</script>
+
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap');
+  :root { color-scheme: dark; --ink:#eaf8ff; --ice:#7fdcff; --warn:#ffc45c; --panel:rgba(0,14,24,.72); }
+  * { box-sizing:border-box; }
+  body { margin:0; background:#000; color:var(--ink); font:18px/1.4 'Atkinson Hyperlegible',system-ui,sans-serif; overflow:hidden; }
+  video { position:fixed; inset:0; width:100%; height:100%; object-fit:cover; }
+  body.glasses video { opacity:0; }
+  #hud { position:fixed; inset:0; display:flex; flex-direction:column; justify-content:space-between;
+         padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom)); }
+  #status { align-self:flex-start; background:var(--panel); padding:6px 14px; border-left:4px solid var(--ice); }
+  #heard { color:var(--ice); min-height:1.4em; text-shadow:0 0 4px #000; }
+  #answer { background:var(--panel); padding:14px 18px; font-size:24px; max-width:34em; max-height:35vh; overflow:auto; margin-bottom:12px; }
+  #answer:empty { display:none; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+  button, input { font:inherit; color:var(--ink); background:var(--panel); border:1px solid var(--ice); border-radius:8px; padding:10px 16px; }
+  button.on { background:var(--ice); color:#001018; }
+  input { flex:1; min-width:180px; }
+  #start { position:fixed; inset:0; margin:auto; width:220px; height:220px; border-radius:50%; border:3px solid var(--ice); font-size:24px; z-index:2; }
+  .note { color:var(--warn); font-size:14px; margin-top:6px; }
+</style>
+</head>
+<body>
+<video id="cam" autoplay playsinline muted></video>
+<div id="hud">
+  <div id="status">Tap Start</div>
+  <div>
+    <div id="heard"></div>
+    <div id="answer" aria-live="polite"></div>
+    <div class="row" id="buttons"></div>
+    <div class="row"><input id="text" placeholder="Or type a question"><button id="ask">Ask</button></div>
+    <div class="note">Testing aid only. Watch your own path and tools.</div>
+  </div>
+</div>
+<button id="start">Start</button>
+
+<script>
+const $ = id => document.getElementById(id);
+const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+let key = CONFIG.apiKey, rec, listening = false, speaking = false, busy = false;
+let coach = false, lastCoach = 0, loop = null, silence, history = [], convo = [], utter;
+
+const status = t => $("status").textContent = t;
+const idle = () => status(coach ? "Coaching: listening to the conversation" :
+  loop ? "Auto-scanning" : listening ? `Say "${CONFIG.name}" and your question` : "Ready");
+
+function getKey() {
+  if (key) return key;
+  try { key = localStorage.getItem("jarvisKey") || ""; } catch {}
+  if (!key) {
+    key = (prompt("Paste your Anthropic API key. It is saved on this device only.") || "").trim();
+    try { if (key) localStorage.setItem("jarvisKey", key); } catch {}
+  }
+  return key;
+}
+
+function snapshot() {
+  const v = $("cam");
+  if (!v.videoWidth) return null;
+  const c = document.createElement("canvas");
+  const s = Math.min(1, 1024 / v.videoWidth);
+  c.width = v.videoWidth * s; c.height = v.videoHeight * s;
+  c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", 0.7).split(",")[1];
+}
+
+async function callAI(model, system, messages) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": getKey(),
+      "anthropic-version": "2023-06-01",
+      "anthropic-dangerous-direct-browser-access": "true"
+    },
+    body: JSON.stringify({ model, max_tokens: 1500, system, messages })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    if (res.status === 401) { key = ""; try { localStorage.removeItem("jarvisKey"); } catch {} }
+    throw new Error(data.error?.message || "Request failed " + res.status);
+  }
+  return data.content.filter(b => b.type === "text").map(b => b.text).join(" ").trim();
+}
+
+const system = () => `${CONFIG.personality} Your name is ${CONFIG.name}. Call the user ${CONFIG.userName}. ${CONFIG.aboutMe}`;
+
+function show(text, aloud = true) {
+  $("answer").textContent = text;
+  if (!aloud || !CONFIG.speak || !window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const u = utter = new SpeechSynthesisUtterance(text);
+  u.lang = CONFIG.language;
+  const voice = speechSynthesis.getVoices().find(v => v.name.includes(CONFIG.voiceName));
+  if (voice) u.voice = voice;
+  speaking = true;
+  rec?.abort();   // stop it hearing itself
+  const done = () => { if (utter !== u) return; utter = null; speaking = false; listen(); };
+  u.onend = u.onerror = done;
+  setTimeout(done, 3000 + text.length * 90);   // in case iPad never fires onend
+  speechSynthesis.speak(u);
+}
+
+async function ask(question, useCamera = true) {
+  if (busy) return;
+  busy = true; status("Thinking");
+  try {
+    const content = [];
+    const img = useCamera && snapshot();
+    if (img) content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: img } });
+    const context = convo.length ? `Recent talk nearby: ${convo.join(" / ")}\n\n` : "";
+    content.push({ type: "text", text: context + question });
+    const reply = await callAI(CONFIG.visionModel, system(), [...history, { role: "user", content }]);
+    history = [...history, { role: "user", content: question }, { role: "assistant", content: reply || "..." }].slice(-8);
+    show(reply); idle();
+  } catch (e) { status("Error: " + e.message); stopLoop(); }
+  busy = false;
+}
+
+async function giveTip() {
+  if (busy || Date.now() - lastCoach < CONFIG.coachEverySeconds * 1000) return;
+  busy = true; lastCoach = Date.now();
+  try {
+    const tip = await callAI(CONFIG.chatModel,
+      system() + " You are quietly helping the user in a conversation. Give one accurate, relevant fact or good follow-up question they could say, under 25 words. If unsure of a fact, offer a question. If nothing is useful, reply only SKIP.",
+      [{ role: "user", content: "Conversation so far: " + convo.join(" / ") }]);
+    if (tip && !tip.includes("SKIP")) show(tip, false);   // silent, so it doesn't interrupt
+  } catch (e) { status("Error: " + e.message); }
+  busy = false;
+}
+
+function stopLoop() {
+  clearInterval(loop); loop = null;
+  document.querySelectorAll("[data-mode]").forEach(b => b.classList.remove("on"));
+}
+
+function runMode(m, button) {
+  const wasOn = button.classList.contains("on");
+  stopLoop();
+  if (wasOn) return idle();
+  ask(m.prompt);
+  if (m.repeat) {
+    button.classList.add("on");
+    loop = setInterval(() => { if (!speaking) ask(m.prompt + " Be very brief."); }, m.repeat * 1000);
+  }
+}
+
+function addButton(label, fn) {
+  const b = document.createElement("button");
+  b.textContent = label; b.onclick = () => fn(b);
+  $("buttons").append(b);
+  return b;
+}
+
+CONFIG.modes.forEach(m => addButton(m.label, b => runMode(m, b)).dataset.mode = m.label.toLowerCase());
+const coachBtn = addButton("Coach", () => setCoach(!coach));
+addButton("Stop", () => { stopLoop(); setCoach(false); speechSynthesis?.cancel(); speaking = false; $("answer").textContent = ""; listen(); });
+addButton("Glasses view", b => b.classList.toggle("on", document.body.classList.toggle("glasses")));
+
+function setCoach(on) {
+  coach = on; convo = [];
+  coachBtn.classList.toggle("on", on);
+  idle();
+}
+
+function heard(text) {
+  $("heard").textContent = text;
+  const at = text.toLowerCase().indexOf(CONFIG.name.toLowerCase());
+  if (at >= 0) {
+    const cmd = text.slice(at + CONFIG.name.length).replace(/^[\s,.!?]+/, "");
+    const word = cmd.toLowerCase().replace(/[.!?]/g, "");
+    if (word === "stop") return [...$("buttons").children].find(b => b.textContent === "Stop").click();
+    if (word === "coach") return setCoach(!coach);
+    const mode = [...document.querySelectorAll("[data-mode]")].find(b => b.dataset.mode === word);
+    if (mode) return mode.click();
+    ask(cmd || "What should I know right now?");
+  } else if (coach) {
+    convo = [...convo, text].slice(-12);
+    giveTip();
+  }
+}
+
+function listen() {
+  if (!listening || speaking) return;
+  try { rec.start(); } catch {}
+}
+
+function setupVoice() {
+  if (!Rec) return status("Voice input isn't available here. Type or use buttons.");
+  rec = new Rec();
+  rec.lang = CONFIG.language; rec.continuous = true; rec.interimResults = true;
+  let latest = "";
+  const flush = () => {
+    clearTimeout(silence);
+    const t = latest.trim(); latest = "";
+    if (t && !speaking) heard(t);
+  };
+  rec.onresult = e => {
+    latest = [...e.results].map(r => r[0].transcript).join(" ");
+    $("heard").textContent = latest;
+    clearTimeout(silence);
+    silence = setTimeout(() => { flush(); rec.abort(); }, 1500);   // pause = end of sentence
+  };
+  rec.onend = () => { flush(); setTimeout(listen, 300); };
+  rec.onerror = e => {
+    if (["not-allowed", "service-not-allowed"].includes(e.error)) {
+      listening = false;
+      status("Mic blocked. Allow it in Safari and turn on Dictation in iPad Settings.");
+    }
+  };
+  listening = true; listen();
+}
+
+$("start").onclick = async () => {
+  $("start").remove();
+  window.speechSynthesis?.speak(new SpeechSynthesisUtterance(""));   // unlock audio on iPad
+  setupVoice();
+  try {
+    $("cam").srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } } });
+    idle();
+  } catch (e) { status("Camera unavailable: " + e.message); }
+  getKey();
+  navigator.wakeLock?.request("screen").catch(() => {});
+};
+
+const send = () => { const q = $("text").value.trim(); if (q) { $("text").value = ""; ask(q); } };
+$("ask").onclick = send;
+$("text").onkeydown = e => { if (e.key === "Enter") send(); };
+</script>
+</body>
+</html>
